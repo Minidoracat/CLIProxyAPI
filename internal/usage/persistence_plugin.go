@@ -274,7 +274,7 @@ func recordToPGDetail(record coreusage.Record, statsKey string) pgDetail {
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	tokens := normaliseDetail(record.Detail)
+	tokens := normaliseDetail(record.Model, record.Detail)
 	return pgDetail{
 		RecordedAt:      ts,
 		StatsKey:        statsKey,

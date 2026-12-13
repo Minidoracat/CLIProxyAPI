@@ -1514,6 +1514,11 @@ observability:
 #   bootstrap-on-start: true
 #
 # Model pricing configuration ($/1M tokens). Managed via the management panel.
+# Enter short-context rates. Usage costs apply the long-context multiplier to the
+# entire request, never to a model's running token total. Input includes cache hits.
+# GPT-5.4/5.5 flagships and 5.6/6.x tiers: >272k; Gemini 2.5/3/3.1 Pro: >200k (2x input/cache, 1.5x output).
+# Grok 4.20/4.3/4.5/4.6/4.7: >=200k (2x); Muse Ember 1.0: >200k (3x); Claude Haiku 5.5: >100k (5x).
+# long_context_complete=false means the snapshot lacks some historical request boundaries.
 # model-prices:
 #   claude-sonnet-4-20250514:
 #     prompt: 3.0

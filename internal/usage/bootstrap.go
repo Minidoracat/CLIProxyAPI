@@ -100,14 +100,23 @@ func backfillModelTokenAggregates(snapshot *StatisticsSnapshot, aggregates []mod
 			continue
 		}
 		modelSnapshot, ok := apiSnapshot.Models[aggregate.Model]
-		if !ok || modelSnapshot.TokenStatsComplete {
+		if !ok || aggregate.TotalRequests != modelSnapshot.TotalRequests || aggregate.Tokens.TotalTokens != modelSnapshot.TotalTokens {
 			continue
 		}
-		if aggregate.TotalRequests != modelSnapshot.TotalRequests || aggregate.Tokens.TotalTokens != modelSnapshot.TotalTokens {
-			continue
+		if modelSnapshot.TokenStatsComplete {
+			if !aggregate.LongContextComplete || modelSnapshot.Tokens != aggregate.Tokens {
+				continue
+			}
+			if modelSnapshot.LongContextComplete && modelSnapshot.LongContextTokens == aggregate.LongContextTokens {
+				continue
+			}
 		}
 		modelSnapshot.Tokens = aggregate.Tokens
 		modelSnapshot.TokenStatsComplete = true
+		if aggregate.LongContextComplete {
+			modelSnapshot.LongContextTokens = aggregate.LongContextTokens
+			modelSnapshot.LongContextComplete = true
+		}
 		apiSnapshot.Models[aggregate.Model] = modelSnapshot
 		snapshot.APIs[aggregate.StatsKey] = apiSnapshot
 		restored++

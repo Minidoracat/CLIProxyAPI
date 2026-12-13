@@ -39,10 +39,12 @@ type pgDetail struct {
 }
 
 type modelTokenAggregate struct {
-	StatsKey      string
-	Model         string
-	TotalRequests int64
-	Tokens        TokenStats
+	StatsKey            string
+	Model               string
+	TotalRequests       int64
+	Tokens              TokenStats
+	LongContextTokens   TokenStats
+	LongContextComplete bool
 }
 
 // PGStore handles all PostgreSQL operations for usage persistence.
@@ -225,6 +227,39 @@ func (s *PGStore) LoadDetailsSince(ctx context.Context, afterID int64, limit int
 	return details, maxID, nil
 }
 
+type modelGroup struct {
+	statsKey, model string
+}
+
+func (s *PGStore) loadLongContextTokens(ctx context.Context, throughID int64) (map[modelGroup]TokenStats, error) {
+	// Coarse filter only: apply the same per-request rules as the live recorder.
+	query := fmt.Sprintf(`
+		SELECT stats_key, model, input_tokens, output_tokens, reasoning_tokens, cached_tokens, total_tokens
+		FROM %s WHERE id <= $1 AND (total_tokens >= $2 OR input_tokens + cached_tokens >= $2)
+	`, s.detailsTable)
+	rows, err := s.db.QueryContext(ctx, query, throughID, minLongPrompt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	long := make(map[modelGroup]TokenStats)
+	for rows.Next() {
+		var key modelGroup
+		var t TokenStats
+		if err := rows.Scan(&key.statsKey, &key.model, &t.InputTokens, &t.OutputTokens, &t.ReasoningTokens, &t.CachedTokens, &t.TotalTokens); err != nil {
+			return nil, err
+		}
+		if LongContextRuleFor(key.model).Applies(t) {
+			long[key] = addTokenStats(long[key], t)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return long, nil
+}
+
 // LoadModelTokenAggregates returns token breakdowns for persisted details up to
 // the supplied snapshot marker. Callers must verify the row count and total
 // tokens before treating an aggregate as a complete historical reconstruction.
@@ -234,6 +269,10 @@ func (s *PGStore) LoadModelTokenAggregates(ctx context.Context, throughID int64)
 	}
 	if throughID <= 0 {
 		return nil, nil
+	}
+	long, errLong := s.loadLongContextTokens(ctx, throughID)
+	if errLong != nil {
+		log.Warnf("usage persistence: long context backfill unavailable: %v", errLong)
 	}
 	query := fmt.Sprintf(`
 		SELECT stats_key, model, COUNT(*),
@@ -266,6 +305,10 @@ func (s *PGStore) LoadModelTokenAggregates(ctx context.Context, throughID int64)
 			&aggregate.Tokens.TotalTokens,
 		); err != nil {
 			return nil, fmt.Errorf("usage pg store: scan model token aggregate: %w", err)
+		}
+		if long != nil {
+			aggregate.LongContextTokens = long[modelGroup{aggregate.StatsKey, aggregate.Model}]
+			aggregate.LongContextComplete = true
 		}
 		aggregates = append(aggregates, aggregate)
 	}

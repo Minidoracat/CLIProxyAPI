@@ -143,15 +143,17 @@ func enrichSnapshotWithCosts(snapshot *usage.StatisticsSnapshot, prices map[stri
 			if !ok {
 				continue
 			}
+			rule := usage.LongContextRuleFor(modelName)
 			var modelTotal float64
 			for i := range modelSnap.Details {
 				d := &modelSnap.Details[i]
-				cost := tokenCost(modelName, d.Tokens, price)
-				d.Cost = cost
-				modelTotal += cost
+				d.Cost = tokenCost(modelName, d.Tokens, price)
+				modelTotal += d.Cost
 			}
 			if modelSnap.TokenStatsComplete || hasTokenStats(modelSnap.Tokens) {
-				modelTotal = tokenCost(modelName, modelSnap.Tokens, price)
+				// Aggregate input is not a prompt. Only the per-request subset earns a premium.
+				input, output := baseTokenCosts(modelName, modelSnap.Tokens, price)
+				modelTotal = input + output + rule.Surcharge(baseTokenCosts(modelName, modelSnap.LongContextTokens, price))
 			}
 			modelSnap.TotalCost = modelTotal
 			apiSnap.Models[modelName] = modelSnap
@@ -165,6 +167,15 @@ func enrichSnapshotWithCosts(snapshot *usage.StatisticsSnapshot, prices map[stri
 }
 
 func tokenCost(model string, tokens usage.TokenStats, price config.ModelPrice) float64 {
+	input, output := baseTokenCosts(model, tokens, price)
+	rule := usage.LongContextRuleFor(model)
+	if rule.Applies(tokens) {
+		return input + output + rule.Surcharge(input, output)
+	}
+	return input + output
+}
+
+func baseTokenCosts(model string, tokens usage.TokenStats, price config.ModelPrice) (float64, float64) {
 	promptTokens := tokens.InputTokens
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "claude-") {
 		promptTokens -= tokens.CachedTokens
@@ -172,9 +183,8 @@ func tokenCost(model string, tokens usage.TokenStats, price config.ModelPrice) f
 			promptTokens = 0
 		}
 	}
-	return float64(promptTokens)/1_000_000*price.Prompt +
-		float64(tokens.CachedTokens)/1_000_000*price.Cache +
-		float64(tokens.OutputTokens)/1_000_000*price.Completion
+	input := float64(promptTokens)/1_000_000*price.Prompt + float64(tokens.CachedTokens)/1_000_000*price.Cache
+	return input, float64(tokens.OutputTokens) / 1_000_000 * price.Completion
 }
 
 func hasTokenStats(tokens usage.TokenStats) bool {

@@ -86,11 +86,13 @@ type apiStats struct {
 
 // modelStats holds aggregated metrics for a specific model within an API.
 type modelStats struct {
-	TotalRequests      int64
-	TotalTokens        int64
-	Tokens             TokenStats
-	TokenStatsComplete bool
-	Details            []RequestDetail
+	TotalRequests       int64
+	TotalTokens         int64
+	Tokens              TokenStats
+	TokenStatsComplete  bool
+	LongContextTokens   TokenStats
+	LongContextComplete bool
+	Details             []RequestDetail
 }
 
 // RequestDetail stores the timestamp, latency, and token usage for a single request.
@@ -139,12 +141,14 @@ type APISnapshot struct {
 
 // ModelSnapshot summarises metrics for a specific model.
 type ModelSnapshot struct {
-	TotalRequests      int64           `json:"total_requests"`
-	TotalTokens        int64           `json:"total_tokens"`
-	TotalCost          float64         `json:"total_cost"`
-	Tokens             TokenStats      `json:"tokens"`
-	TokenStatsComplete bool            `json:"token_stats_complete"`
-	Details            []RequestDetail `json:"details"`
+	TotalRequests       int64           `json:"total_requests"`
+	TotalTokens         int64           `json:"total_tokens"`
+	TotalCost           float64         `json:"total_cost"`
+	Tokens              TokenStats      `json:"tokens"`
+	TokenStatsComplete  bool            `json:"token_stats_complete"`
+	LongContextTokens   TokenStats      `json:"long_context_tokens,omitzero"`
+	LongContextComplete bool            `json:"long_context_complete"`
+	Details             []RequestDetail `json:"details"`
 }
 
 var defaultRequestStatistics = NewRequestStatistics()
@@ -175,7 +179,7 @@ func (s *RequestStatistics) Record(ctx context.Context, record coreusage.Record)
 	if timestamp.IsZero() {
 		timestamp = time.Now()
 	}
-	detail := normaliseDetail(record.Detail)
+	detail := normaliseDetail(record.Model, record.Detail)
 	totalTokens := detail.TotalTokens
 	statsKey := record.APIKey
 	if statsKey == "" {
@@ -229,12 +233,15 @@ func (s *RequestStatistics) updateAPIStats(stats *apiStats, model string, detail
 	stats.TotalTokens += detail.Tokens.TotalTokens
 	modelStatsValue, ok := stats.Models[model]
 	if !ok {
-		modelStatsValue = &modelStats{TokenStatsComplete: true}
+		modelStatsValue = &modelStats{TokenStatsComplete: true, LongContextComplete: true}
 		stats.Models[model] = modelStatsValue
 	}
 	modelStatsValue.TotalRequests++
 	modelStatsValue.TotalTokens += detail.Tokens.TotalTokens
 	modelStatsValue.Tokens = addTokenStats(modelStatsValue.Tokens, detail.Tokens)
+	if LongContextRuleFor(model).Applies(detail.Tokens) {
+		modelStatsValue.LongContextTokens = addTokenStats(modelStatsValue.LongContextTokens, detail.Tokens)
+	}
 	modelStatsValue.Details = append(modelStatsValue.Details, detail)
 	// Evict oldest entries when cap is exceeded
 	if len(modelStatsValue.Details) > DefaultMaxDetailsPerModel {
@@ -270,11 +277,13 @@ func (s *RequestStatistics) Snapshot() StatisticsSnapshot {
 			requestDetails := make([]RequestDetail, len(modelStatsValue.Details))
 			copy(requestDetails, modelStatsValue.Details)
 			apiSnapshot.Models[modelName] = ModelSnapshot{
-				TotalRequests:      modelStatsValue.TotalRequests,
-				TotalTokens:        modelStatsValue.TotalTokens,
-				Tokens:             modelStatsValue.Tokens,
-				TokenStatsComplete: modelStatsValue.TokenStatsComplete,
-				Details:            requestDetails,
+				TotalRequests:       modelStatsValue.TotalRequests,
+				TotalTokens:         modelStatsValue.TotalTokens,
+				Tokens:              modelStatsValue.Tokens,
+				TokenStatsComplete:  modelStatsValue.TokenStatsComplete,
+				LongContextTokens:   modelStatsValue.LongContextTokens,
+				LongContextComplete: modelStatsValue.LongContextComplete,
+				Details:             requestDetails,
 			}
 		}
 		result.APIs[apiName] = apiSnapshot
@@ -417,12 +426,21 @@ func (s *RequestStatistics) ReplaceFromSnapshot(snapshot StatisticsSnapshot) {
 				tokens = aggregateDetailTokens(details)
 				tokenStatsComplete = tokens.TotalTokens == modelSnap.TotalTokens
 			}
+			long, complete := modelSnap.LongContextTokens, modelSnap.LongContextComplete
+			if int64(len(details)) == modelSnap.TotalRequests {
+				long, complete = longContextTokens(modelName, details), true
+			} else if !complete && tokenStatsEmpty(long) {
+				// Legacy snapshots may retain only the newest requests. Never tier their sum.
+				long = longContextTokens(modelName, details)
+			}
 			stats.Models[modelName] = &modelStats{
-				TotalRequests:      modelSnap.TotalRequests,
-				TotalTokens:        modelSnap.TotalTokens,
-				Tokens:             tokens,
-				TokenStatsComplete: tokenStatsComplete,
-				Details:            details,
+				TotalRequests:       modelSnap.TotalRequests,
+				TotalTokens:         modelSnap.TotalTokens,
+				Tokens:              tokens,
+				TokenStatsComplete:  tokenStatsComplete,
+				LongContextTokens:   long,
+				LongContextComplete: complete,
+				Details:             details,
 			}
 		}
 		s.apis[apiName] = stats
@@ -561,13 +579,19 @@ func resolveSuccess(ctx context.Context) bool {
 
 const httpStatusBadRequest = 400
 
-func normaliseDetail(detail coreusage.Detail) TokenStats {
+func normaliseDetail(model string, detail coreusage.Detail) TokenStats {
 	tokens := TokenStats{
 		InputTokens:     detail.InputTokens,
 		OutputTokens:    detail.OutputTokens,
 		ReasoningTokens: detail.ReasoningTokens,
 		CachedTokens:    detail.CachedTokens,
 		TotalTokens:     detail.TotalTokens,
+	}
+	// Some Claude gateways include cache reads in input, unlike native Messages.
+	b := &detail.TokenBreakdown
+	if tokens.CachedTokens > 0 && LongContextRuleFor(model).independentCache &&
+		b.Quality == coreusage.TokenAccountingQualityComplete && b.Valid() && b.Input.TotalTokens == tokens.InputTokens {
+		tokens.InputTokens -= b.Input.CacheReadTokens
 	}
 	if tokens.TotalTokens == 0 {
 		tokens.TotalTokens = detail.InputTokens + detail.OutputTokens + detail.ReasoningTokens
