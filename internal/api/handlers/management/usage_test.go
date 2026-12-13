@@ -1,12 +1,12 @@
 package management
 
 import (
-	"encoding/json"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
@@ -179,6 +179,21 @@ func TestTokenCostTreatsClaudeInputAsUncached(t *testing.T) {
 	want := float64(10)/1_000_000*3 + float64(100)/1_000_000*0.3 + float64(20)/1_000_000*15
 	if got := tokenCost("claude-sonnet-4-6", tokens, price); math.Abs(got-want) > 1e-12 {
 		t.Fatalf("tokenCost() = %.12f, want %.12f", got, want)
+	}
+}
+
+func TestSetConfigKeepsDatabasePricesForUsage(t *testing.T) {
+	file := &config.Config{ModelPrices: map[string]config.ModelPrice{"model": {Prompt: 9}}}
+	h := &Handler{cfg: &config.Config{ModelPrices: map[string]config.ModelPrice{"model": {Prompt: 2}}}}
+	h.SetModelPriceStore(&usage.PGStore{})
+	h.SetConfig(file)
+	if got := h.snapshotModelPrices()["model"].Prompt; got != 2 {
+		t.Fatalf("price after watcher reload = %v, want database price 2", got)
+	}
+	h.SetModelPriceStore(nil)
+	h.SetConfig(file)
+	if got := h.snapshotModelPrices()["model"].Prompt; got != 9 {
+		t.Fatalf("price without database = %v, want file price 9", got)
 	}
 }
 

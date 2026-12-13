@@ -1,13 +1,13 @@
 package management
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
@@ -40,9 +40,7 @@ func (h *Handler) GetUsageStatistics(c *gin.Context) {
 	if h != nil && h.usageStats != nil {
 		snapshot = h.usageStats.Snapshot()
 	}
-	if h != nil && h.cfg != nil {
-		enrichSnapshotWithCosts(&snapshot, h.snapshotModelPrices())
-	}
+	enrichSnapshotWithCosts(&snapshot, h.snapshotModelPrices())
 	c.JSON(http.StatusOK, gin.H{
 		"usage":           snapshot,
 		"failed_requests": snapshot.FailureCount,
@@ -55,9 +53,7 @@ func (h *Handler) ExportUsageStatistics(c *gin.Context) {
 	if h != nil && h.usageStats != nil {
 		snapshot = h.usageStats.Snapshot()
 	}
-	if h != nil && h.cfg != nil {
-		enrichSnapshotWithCosts(&snapshot, h.snapshotModelPrices())
-	}
+	enrichSnapshotWithCosts(&snapshot, h.snapshotModelPrices())
 	c.JSON(http.StatusOK, usageExportPayload{
 		Version:    1,
 		ExportedAt: time.Now().UTC(),

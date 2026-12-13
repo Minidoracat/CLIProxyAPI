@@ -2,12 +2,14 @@ package helps
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/tidwall/gjson"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestApplyPayloadConfigWithRoot_OverrideFileSetsFileContents(t *testing.T) {
@@ -31,7 +33,7 @@ func TestApplyPayloadConfigWithRoot_OverrideFileSetsFileContents(t *testing.T) {
 	payload := []byte(`{"model":"gpt-5.5","instructions":"old prompt","input":"hello"}`)
 	out := ApplyPayloadConfigWithRoot(cfg, "gpt-5.5", "codex", "", payload, nil, "", "")
 
-	if got := gjson.GetBytes(out, "instructions").String(); got != "file prompt\nsecond line" {
+	if got := ojson.GetBytes(out, "instructions").String(); got != "file prompt\nsecond line" {
 		t.Fatalf("instructions = %q, want file contents", got)
 	}
 }
@@ -57,7 +59,7 @@ func TestApplyPayloadConfigWithRoot_DefaultFileKeepsExistingInstructions(t *test
 	payload := []byte(`{"model":"gpt-5.5","instructions":"client prompt","input":"hello"}`)
 	out := ApplyPayloadConfigWithRoot(cfg, "gpt-5.5", "codex", "", payload, nil, "", "")
 
-	if got := gjson.GetBytes(out, "instructions").String(); got != "client prompt" {
+	if got := ojson.GetBytes(out, "instructions").String(); got != "client prompt" {
 		t.Fatalf("instructions = %q, want original client prompt", got)
 	}
 }
@@ -85,10 +87,10 @@ func TestPayloadFileRulesResolveQueryPaths(t *testing.T) {
 			if mode == "default-file" {
 				wantFirst = "client"
 			}
-			if got := gjson.GetBytes(out, "context_management.edits.0.keep").String(); got != wantFirst {
+			if got := ojson.GetBytes(out, "context_management.edits.0.keep").String(); got != wantFirst {
 				t.Fatalf("first keep = %q, want %q", got, wantFirst)
 			}
-			if got := gjson.GetBytes(out, "context_management.edits.1.keep").String(); got != "all" {
+			if got := ojson.GetBytes(out, "context_management.edits.1.keep").String(); got != "all" {
 				t.Fatalf("missing keep = %q, want file contents", got)
 			}
 			if !touched {
@@ -101,5 +103,70 @@ func TestPayloadFileRulesResolveQueryPaths(t *testing.T) {
 				t.Fatalf("unmatched query changed payload ownership: touched=%v, payload=%s", touched, out)
 			}
 		})
+	}
+}
+
+func TestPayloadFileRulesSkipUnreadableFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.md")
+	rules := []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "gpt-*"}},
+		Params: map[string]any{"instructions": missing, "metadata.note": "  "},
+	}}
+	for _, mode := range []string{"default-file", "override-file"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := &config.Config{}
+			if mode == "default-file" {
+				cfg.Payload.DefaultFile = rules
+			} else {
+				cfg.Payload.OverrideFile = rules
+			}
+			payload := []byte(`{"model":"gpt-5.5","input":"hello"}`)
+			out, touched := ApplyPayloadConfigWithRequestTracked(cfg, "gpt-5.5", "codex", "", "", payload, nil, "", "", nil, "instructions")
+			if touched || !bytes.Equal(out, payload) {
+				t.Fatalf("unreadable file rule changed payload: touched=%v, payload=%s", touched, out)
+			}
+		})
+	}
+}
+
+func TestPayloadFinalizerFileRulesUseOriginalAndTrackOverrides(t *testing.T) {
+	dir := t.TempDir()
+	defaultPath := filepath.Join(dir, "default.md")
+	overridePath := filepath.Join(dir, "override.md")
+	if errWrite := os.WriteFile(defaultPath, []byte("default from file"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	if errWrite := os.WriteFile(overridePath, []byte("override from file"), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	models := []config.PayloadModelRule{{Name: "gpt-4o"}}
+	cfg := &config.Config{Payload: config.PayloadConfig{
+		DefaultFile: []config.PayloadRule{{Models: models, Params: map[string]any{"instructions": defaultPath, "present": defaultPath}}},
+		// Override wins over the built-in value and is later replaced by the file rule.
+		Override:     []config.PayloadRule{{Models: models, Params: map[string]any{"system": "inline"}}},
+		OverrideFile: []config.PayloadRule{{Models: models, Params: map[string]any{"system": overridePath}}},
+	}}
+	original := []byte(`{"model":"gpt-4o","present":"caller"}`)
+	req := cliproxyexecutor.Request{Model: "gpt-4o", Payload: original}
+	ctx := WithPayloadFinalizer(context.Background(), NewPayloadFinalizer(cfg, "openai", "gpt-4o", "openai", "", original, req, cliproxyexecutor.Options{}))
+
+	doc := ojson.NewDoc([]byte(`{"model":"gpt-4o","present":"caller","instructions":"built-in","system":"built-in"}`))
+	FinalizePayloadDoc(ctx, doc)
+	out := doc.Bytes()
+
+	if got := ojson.GetBytes(out, "instructions").String(); got != "default from file" {
+		t.Fatalf("instructions = %q, want default file contents (absent from original)", got)
+	}
+	if got := ojson.GetBytes(out, "present").String(); got != "caller" {
+		t.Fatalf("present = %q, want caller value", got)
+	}
+	if got := ojson.GetBytes(out, "system").String(); got != "override from file" {
+		t.Fatalf("system = %q, want override file contents", got)
+	}
+	if !PayloadOverridesPath(ctx, "system") {
+		t.Fatal("override-file write was not recorded as an override")
+	}
+	if PayloadOverridesPath(ctx, "instructions") {
+		t.Fatal("default-file write must not be recorded as an override")
 	}
 }

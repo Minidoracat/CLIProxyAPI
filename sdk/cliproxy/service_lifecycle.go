@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	internalusage "github.com/router-for-me/CLIProxyAPI/v8/internal/usage"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -58,9 +59,14 @@ func (s *Service) Run(ctx context.Context) error {
 	s.startModelCatalogUpdaters(ctx)
 
 	usage.StartDefault(ctx)
-	homeEnabled := s.cfg != nil && s.cfg.Home.Enabled
+	cfg := s.currentConfig()
+	homeEnabled := cfg != nil && cfg.Home.Enabled
 	if homeEnabled {
+		s.cfgMu.Lock()
 		forceHomeRuntimeConfig(s.cfg)
+		cfg = s.cfg
+		s.cfgMu.Unlock()
+		s.applyKVStoreConfig(cfg)
 		redisqueue.SetUsageStatisticsEnabled(true)
 	}
 
@@ -76,18 +82,19 @@ func (s *Service) Run(ctx context.Context) error {
 		if errEnsureAuthDir := s.ensureAuthDir(); errEnsureAuthDir != nil {
 			return errEnsureAuthDir
 		}
+		s.applyKVStoreConfig(cfg)
 	}
 
-	s.applyRetryConfig(s.cfg)
-	s.configureCooldownStateStore(s.cfg)
+	s.applyRetryConfig(cfg)
+	s.configureCooldownStateStore(cfg)
 
 	s.registerPluginAuthParser()
 	if s.coreManager != nil && !homeEnabled {
 		if errLoad := s.coreManager.Load(ctx); errLoad != nil {
 			log.Warnf("failed to load auth store: %v", errLoad)
 		}
-		s.registerConfigAPIKeyAuths(coreauth.WithSkipPersist(ctx), s.cfg)
-		if s.cfg.SaveCooldownStatus {
+		s.registerConfigAPIKeyAuths(coreauth.WithSkipPersist(ctx), cfg)
+		if cfg != nil && cfg.SaveCooldownStatus {
 			if errRestoreCooldown := s.coreManager.RestoreCooldownStates(ctx); errRestoreCooldown != nil {
 				log.Warnf("failed to restore cooldown state: %v", errRestoreCooldown)
 			}
@@ -102,7 +109,8 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	if !homeEnabled {
-		tokenResult, err := s.tokenProvider.Load(ctx, s.cfg)
+		s.startCopilotCatalogRefresh(ctx)
+		tokenResult, err := s.tokenProvider.Load(ctx, cfg)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -110,7 +118,7 @@ func (s *Service) Run(ctx context.Context) error {
 			tokenResult = &TokenClientResult{}
 		}
 
-		apiKeyResult, err := s.apiKeyProvider.Load(ctx, s.cfg)
+		apiKeyResult, err := s.apiKeyProvider.Load(ctx, cfg)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -130,16 +138,23 @@ func (s *Service) Run(ctx context.Context) error {
 		redisqueue.SetEnabled(true)
 	}
 
-	// handlers no longer depend on legacy clients; pass nil slice initially
-	s.server = api.NewServer(s.cfg, s.coreManager, s.accessManager, s.configPath, s.serverOptions...)
-	if s.cfg != nil && s.cfg.UsageStatisticsEnabled && s.cfg.UsageStatisticsPersistence.Enabled {
-		if errPersist := s.initUsagePersistence(ctx); errPersist != nil {
+	// Resolve database prices before NewServer snapshots its configuration.
+	if cfg != nil && cfg.UsageStatisticsEnabled && cfg.UsageStatisticsPersistence.Enabled {
+		serverCfg := *cfg
+		cfg = &serverCfg
+		if errPersist := s.initUsagePersistence(ctx, cfg); errPersist != nil {
 			log.Warnf("usage persistence unavailable, continuing with in-memory only: %v", errPersist)
 		}
 	}
+	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, s.serverOptions...)
+	if s.usagePGStore != nil {
+		s.server.SetModelPriceStore(s.usagePGStore)
+	}
 	s.syncPluginRuntimeConfig(ctx)
 	if homeEnabled {
+		s.configRuntimeMu.Lock()
 		s.syncPluginModelRuntime(ctx)
+		s.configRuntimeMu.Unlock()
 	}
 
 	if s.authManager == nil {
@@ -171,7 +186,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	if s.hooks.OnBeforeStart != nil {
-		s.hooks.OnBeforeStart(s.cfg)
+		s.hooks.OnBeforeStart(s.currentConfig())
 	}
 
 	s.serverErr = make(chan error, 1)
@@ -184,10 +199,15 @@ func (s *Service) Run(ctx context.Context) error {
 	}()
 
 	time.Sleep(100 * time.Millisecond)
-	fmt.Printf("API server started successfully on: %s:%d\n", s.cfg.Host, s.cfg.Port)
+	if currentCfg := s.currentConfig(); currentCfg != nil {
+		fmt.Printf("API server started successfully on: %s:%d\n", currentCfg.Host, currentCfg.Port)
+	}
 
-	s.applyPprofConfig(s.cfg)
-	s.applyDiscoveryConfig(s.cfg)
+	s.configRuntimeMu.Lock()
+	currentCfg := s.currentConfig()
+	s.applyPprofConfig(currentCfg)
+	s.applyDiscoveryConfig(currentCfg)
+	s.configRuntimeMu.Unlock()
 
 	if s.hooks.OnAfterStart != nil {
 		s.hooks.OnAfterStart(s)
@@ -197,25 +217,33 @@ func (s *Service) Run(ctx context.Context) error {
 		var watcherWrapper *WatcherWrapper
 		reloadCallback := func(newCfg *config.Config) { s.applyWatcherConfigUpdate(newCfg) }
 
-		watcherWrapper, errCreate := s.watcherFactory(s.configPath, s.cfg.AuthDir, reloadCallback)
+		authDir := ""
+		if currentCfg := s.currentConfig(); currentCfg != nil {
+			authDir = currentCfg.AuthDir
+		}
+		watcherWrapper, errCreate := s.watcherFactory(s.configPath, authDir, reloadCallback)
 		if errCreate != nil {
 			return fmt.Errorf("cliproxy: failed to create watcher: %w", errCreate)
 		}
-		s.watcher = watcherWrapper
+		s.setWatcher(watcherWrapper)
 		s.ensureAuthUpdateQueue(ctx)
 		if s.authUpdates != nil {
 			watcherWrapper.SetAuthUpdateQueue(s.authUpdates)
 		}
-		watcherWrapper.SetConfig(s.cfg)
+		watcherWrapper.SetConfig(s.currentConfig())
 		s.registerPluginAuthParser()
 
 		watcherCtx, watcherCancel := context.WithCancel(context.Background())
+		s.cfgMu.Lock()
 		s.watcherCancel = watcherCancel
+		s.cfgMu.Unlock()
 		if errStart := watcherWrapper.Start(watcherCtx); errStart != nil {
 			return fmt.Errorf("cliproxy: failed to start watcher: %w", errStart)
 		}
 		log.Info("file watcher started for config and auth directory changes")
+		s.configRuntimeMu.Lock()
 		s.syncPluginModelRuntime(ctx)
+		s.configRuntimeMu.Unlock()
 	}
 
 	s.registerModelRefreshCallback()
@@ -245,17 +273,45 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var refreshErr error
+	if s.coreManager != nil {
+		s.shutdownRefreshWaiters.Add(1)
+		errStopRefresh := s.coreManager.StopAutoRefreshContext(ctx)
+		if errStopRefresh != nil {
+			log.Errorf("failed to stop auth auto-refresh: %v", errStopRefresh)
+			refreshErr = errStopRefresh
+			if s.shutdownRefreshWaiters.Add(-1) > 0 || !s.shutdownCleanupStarted.CompareAndSwap(false, true) {
+				return refreshErr
+			}
+		} else {
+			s.shutdownRefreshWaiters.Add(-1)
+		}
+	}
+
 	var shutdownErr error
 	s.shutdownOnce.Do(func() {
-		if ctx == nil {
-			ctx = context.Background()
-		}
+		s.shutdownCleanupStarted.Store(true)
 
 		s.homeMu.Lock()
 		runCancel := s.runCancel
 		s.homeMu.Unlock()
 		if runCancel != nil {
 			runCancel()
+		}
+		s.cfgMu.RLock()
+		catalogs := s.copilotCatalogs
+		s.cfgMu.RUnlock()
+		if catalogs != nil {
+			catalogs.cancel()
+			select {
+			case <-catalogs.done:
+			case <-ctx.Done():
+				shutdownErr = ctx.Err()
+			}
 		}
 
 		s.homeLifecycleMu.Lock()
@@ -306,16 +362,16 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 		// legacy refresh loop removed; only stopping core auth manager below
 
-		if s.watcherCancel != nil {
-			s.watcherCancel()
+		s.cfgMu.RLock()
+		watcherCancel := s.watcherCancel
+		s.cfgMu.RUnlock()
+		if watcherCancel != nil {
+			watcherCancel()
 		}
-		if s.coreManager != nil {
-			s.coreManager.StopAutoRefresh()
-		}
-		if s.watcher != nil {
-			if err := s.watcher.Stop(); err != nil {
+		if watcher := s.currentWatcher(); watcher != nil {
+			if err := watcher.Stop(); err != nil {
 				log.Errorf("failed to stop file watcher: %v", err)
-				shutdownErr = err
+				shutdownErr = errors.Join(shutdownErr, err)
 			}
 		}
 		if s.wsGateway != nil {
@@ -359,8 +415,8 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		if s.pluginHost != nil {
 			sdktranslator.SetPluginHooks(nil)
 			sdkAuth.RegisterPluginAuthParser(nil)
-			if s.watcher != nil {
-				s.watcher.SetPluginAuthParser(nil)
+			if watcher := s.currentWatcher(); watcher != nil {
+				watcher.SetPluginAuthParser(nil)
 			}
 			s.pluginHost.ApplyConfig(ctx, &config.Config{})
 			s.pluginHost.RegisterModels(ctx, registry.GetGlobalRegistry())
@@ -378,16 +434,25 @@ func (s *Service) Shutdown(ctx context.Context) error {
 			s.usagePersistence.Stop()
 		}
 
+		if errShutdownKV := s.shutdownKVStore(); errShutdownKV != nil {
+			log.Errorf("failed to stop local kv store: %v", errShutdownKV)
+			if shutdownErr == nil {
+				shutdownErr = errShutdownKV
+			}
+		}
+
+		s.shutdownAntigravitySnapshotTracking()
+		helps.RetireProxyPoolPublisher(s.proxyPoolPublisher)
 		usage.StopDefault()
 	})
-	return shutdownErr
+	return errors.Join(refreshErr, shutdownErr)
 }
 
 // initUsagePersistence connects to PostgreSQL, ensures the schema exists,
 // optionally bootstraps in-memory stats from the last snapshot, and starts
 // the background persistence plugin.
-func (s *Service) initUsagePersistence(ctx context.Context) error {
-	cfg := s.cfg.UsageStatisticsPersistence
+func (s *Service) initUsagePersistence(ctx context.Context, serverCfg *config.Config) error {
+	cfg := serverCfg.UsageStatisticsPersistence
 	store, err := internalusage.NewPGStore(ctx, cfg.PostgresDSN, cfg.Schema)
 	if err != nil {
 		return fmt.Errorf("connect to usage database: %w", err)
@@ -422,15 +487,11 @@ func (s *Service) initUsagePersistence(ctx context.Context) error {
 		log.Warnf("usage persistence: model_prices schema creation failed: %v", err)
 	} else {
 		s.usagePGStore = store
-		if s.server != nil {
-			s.server.SetModelPriceStore(store)
-			log.Info("usage persistence: model price store injected into management handler")
-		}
-		prices, seeded, syncErr := reconcileModelPrices(ctx, store, s.cfg.ModelPrices)
+		prices, seeded, syncErr := reconcileModelPrices(ctx, store, serverCfg.ModelPrices)
 		if syncErr != nil {
 			log.Warnf("usage persistence: model price synchronization failed, using config fallback: %v", syncErr)
 		} else {
-			s.cfg.ModelPrices = prices
+			serverCfg.ModelPrices = prices
 			if seeded {
 				log.Infof("usage persistence: seeded %d model prices from config", len(prices))
 			} else {
@@ -468,19 +529,24 @@ func reconcileModelPrices(ctx context.Context, store modelPriceStore, configured
 }
 
 func (s *Service) ensureAuthDir() error {
-	info, err := os.Stat(s.cfg.AuthDir)
+	cfg := s.currentConfig()
+	authDir := ""
+	if cfg != nil {
+		authDir = cfg.AuthDir
+	}
+	info, err := os.Stat(authDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			if mkErr := os.MkdirAll(s.cfg.AuthDir, 0o755); mkErr != nil {
-				return fmt.Errorf("cliproxy: failed to create auth directory %s: %w", s.cfg.AuthDir, mkErr)
+			if mkErr := os.MkdirAll(authDir, 0o755); mkErr != nil {
+				return fmt.Errorf("cliproxy: failed to create auth directory %s: %w", authDir, mkErr)
 			}
-			log.Infof("created missing auth directory: %s", s.cfg.AuthDir)
+			log.Infof("created missing auth directory: %s", authDir)
 			return nil
 		}
-		return fmt.Errorf("cliproxy: error checking auth directory %s: %w", s.cfg.AuthDir, err)
+		return fmt.Errorf("cliproxy: error checking auth directory %s: %w", authDir, err)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("cliproxy: auth path exists but is not a directory: %s", s.cfg.AuthDir)
+		return fmt.Errorf("cliproxy: auth path exists but is not a directory: %s", authDir)
 	}
 	return nil
 }
@@ -492,8 +558,17 @@ func (s *Service) startModelCatalogUpdaters(ctx context.Context) {
 	s.cfgMu.RUnlock()
 	proxyURL := ""
 	if cfg != nil {
-		registry.StartModelCatalogUpdaters(ctx, cfg.Models, cfg.Home.Enabled)
+		registry.StartModelCatalogUpdatersWithProxyProvider(ctx, cfg.Models, cfg.Home.Enabled, s.currentProxyURL)
 		proxyURL = cfg.ProxyURL
 	}
 	executor.StartXAIVersionUpdater(ctx, proxyURL)
+	sdkAuth.StartAntigravityVersionUpdaterWithProxyProvider(ctx, s.currentProxyURL)
+}
+
+func (s *Service) currentProxyURL() string {
+	cfg := s.currentConfig()
+	if cfg == nil {
+		return ""
+	}
+	return cfg.ProxyURL
 }
