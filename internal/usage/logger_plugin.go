@@ -133,6 +133,8 @@ type StatisticsSnapshot struct {
 
 // APISnapshot summarises metrics for a single API key.
 type APISnapshot struct {
+	SuccessCount  int64                    `json:"success_count,omitempty"`
+	FailureCount  int64                    `json:"failure_count,omitempty"`
 	TotalRequests int64                    `json:"total_requests"`
 	TotalTokens   int64                    `json:"total_tokens"`
 	TotalCost     float64                  `json:"total_cost"`
@@ -141,6 +143,8 @@ type APISnapshot struct {
 
 // ModelSnapshot summarises metrics for a specific model.
 type ModelSnapshot struct {
+	SuccessCount        int64           `json:"success_count,omitempty"`
+	FailureCount        int64           `json:"failure_count,omitempty"`
 	TotalRequests       int64           `json:"total_requests"`
 	TotalTokens         int64           `json:"total_tokens"`
 	TotalCost           float64         `json:"total_cost"`

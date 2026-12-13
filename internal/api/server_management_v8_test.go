@@ -49,7 +49,7 @@ func TestManagementV8RoutesShareAccessControl(t *testing.T) {
 			s := &Server{cfg: cfg, engine: gin.New(), mgmt: h}
 			s.managementRoutesEnabled.Store(tc.enabled)
 			s.registerManagementRoutes()
-			for _, route := range []string{"/v0/management/config", "/v8/management/config", "/v0/management/plugins", "/v8/management/plugins"} {
+			for _, route := range []string{"/v0/management/config", "/v8/management/config", "/v0/management/plugins", "/v8/management/plugins", "/v8/management/observability/usage"} {
 				req := httptest.NewRequest(http.MethodGet, route, nil)
 				req.RemoteAddr = "127.0.0.1:1234"
 				if tc.authorized {
@@ -91,7 +91,7 @@ func TestManagementV8IndependentContract(t *testing.T) {
 	}
 	for _, route := range []string{
 		"GET /v0/management/debug", "PUT /v0/management/request-retry", "GET /v0/management/auth-files",
-		"GET /v8/management/observability/logs", "GET /v8/management/observability/usage/queue",
+		"GET /v8/management/observability/logs", "GET /v8/management/observability/usage", "GET /v8/management/observability/usage/queue",
 		"GET /v8/management/credentials", "POST /v8/management/credentials", "POST /v8/management/credentials/verify",
 		"GET /v8/management/oauth/auth-url", "POST /v8/management/oauth/auth-url", "POST /v8/management/oauth/import", "POST /v8/management/oauth/callback",
 		"POST /v8/management/routing/cooldown/reset",
@@ -116,6 +116,11 @@ func TestManagementV8IndependentContract(t *testing.T) {
 			t.Fatalf("%s %s: status=%d body=%s", method, url, response.Code, response.Body.String())
 		}
 		return strings.TrimSpace(response.Body.String())
+	}
+	request(http.MethodGet, "/v8/management/observability/usage?range=all", "", http.StatusOK)
+	request(http.MethodGet, "/v8/management/observability/usage?range=30d", "", http.StatusBadRequest)
+	for _, window := range []string{"7h", "24h", "7d"} {
+		request(http.MethodGet, "/v8/management/observability/usage?range="+window, "", http.StatusServiceUnavailable)
 	}
 	for _, tc := range []struct {
 		query, channel string

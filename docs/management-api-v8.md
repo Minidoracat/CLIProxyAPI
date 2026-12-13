@@ -177,6 +177,7 @@ retain the corresponding business operation's fields.
 | `/observability/logs/errors` | GET | List error-log files. |
 | `/observability/logs/errors/<name>` | GET | Download an error-log file. |
 | `/observability/logs/requests/<id>` | GET | Get a request log. |
+| `/observability/usage` | GET | Get all-time or rolling usage statistics. |
 | `/observability/usage/api-keys` | GET | Get API-key usage. |
 | `/observability/usage/queue` | GET | Get queued usage events. |
 | `/credentials` | GET, POST, DELETE | List, upload, or delete credential files. |
@@ -198,6 +199,28 @@ retain the corresponding business operation's fields.
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+## Usage statistics
+
+`GET /v8/management/observability/usage` (or `?range=all`) returns the live
+all-time snapshot. For `?range=7h`, `?range=24h`, or `?range=7d`, the server
+selects persisted requests by timestamp, including both `window.start` and
+`window.end` (UTC). The response includes `range`, `window`, `failed_requests`
+and `usage`. Other ranges return 400. If PostgreSQL is unavailable the server
+returns 503 instead of substituting all-time values.
+
+Rolling request counts, successes, failures, token breakdowns and `total_cost`
+cover every stored request in the window, including at API and model level.
+Missing success or failure counters in a nonempty group mean zero. Current
+prices apply, including per-request long-context rates. When `details_truncated`
+is true only the latest 20,000 events are returned across all groups, so
+detail-based charts and latency samples may cover less than the full window.
+Use `details` for chart series: the all-time `requests_by_day`, `requests_by_hour`,
+`tokens_by_day` and `tokens_by_hour` fields are null in rolling windows.
+
+Windows exclude in-memory imports and batches awaiting persistence.
+Keep at least seven days of history. `retention_limited` flags a configured
+retention period shorter than the selected window.
 
 ## OAuth
 
