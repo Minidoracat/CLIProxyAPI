@@ -41,9 +41,27 @@ func TestPGWindowSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, limit := range []int{2, 203} {
-		s, truncated, err := store.LoadWindowSnapshot(ctx, start, end, limit)
+		var visited, failed, tokens int64
+		visit := func(_ string, _ time.Time, failure bool, t TokenStats) {
+			visited++
+			tokens += t.TotalTokens
+			if failure {
+				failed++
+			}
+		}
+		s, truncated, err := store.LoadWindowSnapshot(ctx, start, end, limit, visit)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if visited != s.TotalRequests || tokens != s.TotalTokens || failed != s.FailureCount {
+			t.Fatalf("limit %d: chart rows=%d tokens=%d failed=%d", limit, visited, tokens, failed)
+		}
+		visited, failed, tokens = 0, 0, 0
+		if err := store.VisitChartHistory(ctx, start, end, visit); err != nil {
+			t.Fatal(err)
+		}
+		if visited != s.TotalRequests || tokens != s.TotalTokens || failed != s.FailureCount {
+			t.Fatalf("history rows=%d tokens=%d failed=%d", visited, tokens, failed)
 		}
 		a := s.APIs["a"]
 		m := a.Models[model]
@@ -63,7 +81,7 @@ func TestPGWindowSnapshot(t *testing.T) {
 			t.Fatalf("limit %d: wrong recent events or order", limit)
 		}
 	}
-	empty, truncated, err := store.LoadWindowSnapshot(ctx, start.Add(time.Hour), end.Add(-time.Hour), 2)
+	empty, truncated, err := store.LoadWindowSnapshot(ctx, start.Add(time.Hour), end.Add(-time.Hour), 2, nil)
 	if err != nil || truncated || empty.TotalRequests != 0 || len(empty.APIs) != 0 {
 		t.Fatalf("empty interval: %+v, truncated=%v, err=%v", empty, truncated, err)
 	}

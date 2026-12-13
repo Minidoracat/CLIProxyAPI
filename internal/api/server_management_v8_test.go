@@ -119,6 +119,10 @@ func TestManagementV8IndependentContract(t *testing.T) {
 	}
 	request(http.MethodGet, "/v8/management/observability/usage?range=all", "", http.StatusOK)
 	request(http.MethodGet, "/v8/management/observability/usage?range=30d", "", http.StatusBadRequest)
+	for _, tz := range []string{"", "Local", "Bad/TimeZone"} {
+		request(http.MethodGet, "/v8/management/observability/usage?range=7d&tz="+tz, "", http.StatusBadRequest)
+	}
+	request(http.MethodGet, "/v8/management/observability/usage?range=all&tz=UTC", "", http.StatusServiceUnavailable)
 	for _, window := range []string{"7h", "24h", "7d"} {
 		request(http.MethodGet, "/v8/management/observability/usage?range="+window, "", http.StatusServiceUnavailable)
 	}

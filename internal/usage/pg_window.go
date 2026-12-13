@@ -9,7 +9,7 @@ import (
 
 // LoadWindowSnapshot aggregates the entire interval in one database snapshot.
 // Only event samples are bounded; older rows still contribute to pricing and counts.
-func (s *PGStore) LoadWindowSnapshot(ctx context.Context, start, end time.Time, maxDetails int) (StatisticsSnapshot, bool, error) {
+func (s *PGStore) LoadWindowSnapshot(ctx context.Context, start, end time.Time, maxDetails int, visit func(string, time.Time, bool, TokenStats)) (StatisticsSnapshot, bool, error) {
 	query := fmt.Sprintf(`SELECT recorded_at, stats_key, model, source, auth_index, failed, latency_ms,
 		input_tokens, output_tokens, reasoning_tokens, cached_tokens, total_tokens
 		FROM %s WHERE recorded_at BETWEEN $1 AND $2 ORDER BY recorded_at DESC, id DESC`, s.detailsTable)
@@ -60,6 +60,9 @@ func (s *PGStore) LoadWindowSnapshot(ctx context.Context, start, end time.Time, 
 		if LongContextRuleFor(model).Applies(*t) {
 			m.LongContextTokens = addTokenStats(m.LongContextTokens, *t)
 		}
+		if visit != nil {
+			visit(model, d.Timestamp, d.Failed, *t)
+		}
 		if snapshot.TotalRequests <= int64(maxDetails) {
 			m.Details = append(m.Details, d)
 		}
@@ -75,4 +78,31 @@ func (s *PGStore) LoadWindowSnapshot(ctx context.Context, start, end time.Time, 
 		}
 	}
 	return snapshot, snapshot.TotalRequests > int64(maxDetails), nil
+}
+
+// VisitChartHistory skips the event sort, identifiers and snapshot construction
+// when only the retained history is needed for the all-time charts.
+func (s *PGStore) VisitChartHistory(ctx context.Context, start, end time.Time, visit func(string, time.Time, bool, TokenStats)) error {
+	query := fmt.Sprintf(`SELECT recorded_at, model, failed, input_tokens, output_tokens,
+		reasoning_tokens, cached_tokens, total_tokens
+		FROM %s WHERE recorded_at BETWEEN $1 AND $2`, s.detailsTable)
+	rows, err := s.db.QueryContext(ctx, query, start, end)
+	if err != nil {
+		return fmt.Errorf("query chart history: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ts time.Time
+		var model string
+		var failed bool
+		var t TokenStats
+		if err := rows.Scan(&ts, &model, &failed, &t.InputTokens, &t.OutputTokens, &t.ReasoningTokens, &t.CachedTokens, &t.TotalTokens); err != nil {
+			return fmt.Errorf("scan chart history: %w", err)
+		}
+		if model == "" {
+			model = "unknown"
+		}
+		visit(model, ts, failed, t)
+	}
+	return rows.Err()
 }

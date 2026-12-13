@@ -213,14 +213,46 @@ Rolling request counts, successes, failures, token breakdowns and `total_cost`
 cover every stored request in the window, including at API and model level.
 Missing success or failure counters in a nonempty group mean zero. Current
 prices apply, including per-request long-context rates. When `details_truncated`
-is true only the latest 20,000 events are returned across all groups, so
-detail-based charts and latency samples may cover less than the full window.
-Use `details` for chart series: the all-time `requests_by_day`, `requests_by_hour`,
-`tokens_by_day` and `tokens_by_hour` fields are null in rolling windows.
+is true only the latest 20,000 events are returned across all groups. This
+affects event lists and latency samples, not the chart series below.
 
 Windows exclude in-memory imports and batches awaiting persistence.
 Keep at least seven days of history. `retention_limited` flags a configured
 retention period shorter than the selected window.
+
+### Usage charts
+
+Pass `tz` with the browser's IANA time zone, for example
+`GET /v8/management/observability/usage?range=7d&tz=Asia%2FTaipei`.
+An empty or invalid zone or `Local` returns 400. Without `tz` the response
+does not include `charts`. Chart queries require PostgreSQL (503 if unavailable).
+
+`charts.timezone` identifies the requested zone. The server computes all
+series before limiting events. Buckets are ordered oldest first; a timestamp
+on a boundary belongs to the newer bucket, including the window end.
+
+- `hourly` covers the selected window, including partial hours. Use `start`
+  (UTC) as the identity, not the local label, which can repeat on a DST change.
+- `daily` uses `date` (`YYYY-MM-DD`) in the requested time zone, including
+  intervening days with no requests. The first and last days may be partial.
+- `minutes` contains 60 one-minute buckets ending at `window.end`.
+- `health` (7d and all only) contains 672 consecutive 15-minute buckets ending
+  at `window.end`, each with `start`, `success`, `failure` and `rate` (0–1,
+  or -1 for no samples).
+
+Hourly, daily and minute buckets include `requests`, `failed`, `tokens`
+(the same breakdown as a request) and `cost`. Hourly and daily buckets
+also contain a sparse `models` map with `requests` and `tokens` (total)
+for each active model across all APIs. Missing entries mean zero.
+
+With `range=all&tz=…`, `usage` remains the live all-time snapshot. The charts
+use only persisted history: daily from the earliest retained event, hourly
+over the last 24 hours. A positive retention setting limits the history
+and sets `retention_limited`. Expired events and memory-only imports cannot
+be reconstructed from all-time totals.
+`window.start` is the retention cutoff (the Unix epoch if unlimited), not
+the first event. Read `charts.daily[0].date` for the first day with data
+when the daily array is nonempty.
 
 ## OAuth
 
