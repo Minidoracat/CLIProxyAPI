@@ -4,6 +4,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -189,6 +191,20 @@ func TestSetConfigKeepsDatabasePricesForUsage(t *testing.T) {
 	h.SetConfig(file)
 	if got := h.snapshotModelPrices()["model"].Prompt; got != 2 {
 		t.Fatalf("price after watcher reload = %v, want database price 2", got)
+	}
+	h.configFilePath = filepath.Join(t.TempDir(), "config.yaml")
+	router := gin.New()
+	router.PUT("/v0/management/config.yaml", h.PutConfigYAML)
+	router.PUT("/v8/management/config.yaml", h.ConfigV8)
+	for _, path := range []string{"/v0/management/config.yaml", "/v8/management/config.yaml"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, path, strings.NewReader("model-prices: {model: {prompt: 9}}\n")))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		if got := h.snapshotModelPrices()["model"].Prompt; got != 2 {
+			t.Fatalf("price after PUT %s = %v, want database price 2", path, got)
+		}
 	}
 	h.SetModelPriceStore(nil)
 	h.SetConfig(file)

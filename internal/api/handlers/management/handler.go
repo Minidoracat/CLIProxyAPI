@@ -146,12 +146,8 @@ func (h *Handler) SetConfig(cfg *config.Config) {
 	prevSecretHash := ""
 	if h.cfg != nil {
 		prevSecretHash = h.cfg.RemoteManagement.SecretKey
-		// The watcher republishes file prices even when PostgreSQL owns pricing.
-		if h.modelPriceStore != nil && cloned != nil {
-			cloned.ModelPrices = h.cfg.ModelPrices
-		}
 	}
-	h.cfg = cloned
+	h.replaceConfigLocked(cloned)
 	nextSecretHash := ""
 	if cloned != nil {
 		nextSecretHash = cloned.RemoteManagement.SecretKey
@@ -159,6 +155,14 @@ func (h *Handler) SetConfig(cfg *config.Config) {
 	if prevSecretHash != nextSecretHash {
 		h.authCache.invalidate()
 	}
+}
+
+func (h *Handler) replaceConfigLocked(next *config.Config) {
+	// Reloads and full config saves carry file prices, not the active PostgreSQL prices.
+	if h.modelPriceStore != nil && h.cfg != nil && next != nil {
+		next.ModelPrices = h.cfg.ModelPrices
+	}
+	h.cfg = next
 }
 
 // configSnapshot returns an independent copy of h.cfg under h.mu, for code that runs outside the request holding it.
