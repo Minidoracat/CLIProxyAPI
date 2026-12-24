@@ -39,7 +39,7 @@ type PersistencePlugin struct {
 	retentionDays int
 	ch            chan pgDetail
 	stopOnce      sync.Once
-	stopped       chan struct{} // closed when batchWorker exits
+	writers       sync.WaitGroup // batchWorker and snapshotWorker
 	cancel        context.CancelFunc
 	running       atomic.Bool
 }
@@ -76,7 +76,6 @@ func NewPersistencePlugin(cfg PersistencePluginConfig) *PersistencePlugin {
 		flushSecs:     fs,
 		retentionDays: cfg.RetentionDays,
 		ch:            make(chan pgDetail, buf),
-		stopped:       make(chan struct{}),
 	}
 }
 
@@ -104,11 +103,12 @@ func (p *PersistencePlugin) Start(ctx context.Context) {
 	if p == nil {
 		return
 	}
-	workerCtx, cancel := context.WithCancel(ctx)
+	// Only Stop ends the workers: the service context is cancelled before the usage queue drains.
+	workerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	p.cancel = cancel
 	p.running.Store(true)
-	go p.batchWorker(workerCtx)
-	go p.snapshotWorker(workerCtx)
+	p.writers.Go(func() { p.batchWorker(workerCtx) })
+	p.writers.Go(func() { p.snapshotWorker(workerCtx) })
 	if p.retentionDays > 0 {
 		go p.retentionWorker(workerCtx)
 	}
@@ -124,7 +124,7 @@ func (p *PersistencePlugin) Stop() {
 		if p.cancel != nil {
 			p.cancel()
 		}
-		<-p.stopped // wait for batchWorker to drain and exit
+		p.writers.Wait() // drain first; a late periodic snapshot must not overwrite the final one
 
 		// Final snapshot flush with a fresh context — the worker context is
 		// already cancelled, so we must NOT reuse it for DB operations.
@@ -140,7 +140,6 @@ func (p *PersistencePlugin) Stop() {
 
 // batchWorker reads from the channel and batch-inserts to PG.
 func (p *PersistencePlugin) batchWorker(ctx context.Context) {
-	defer close(p.stopped)
 	batch := make([]pgDetail, 0, p.batchSize)
 	ticker := time.NewTicker(time.Duration(p.flushSecs) * time.Second)
 	defer ticker.Stop()

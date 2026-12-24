@@ -113,6 +113,41 @@ func TestPersistencePluginConvertRecord(t *testing.T) {
 	}
 }
 
+func TestPersistencePluginKeepsWritingAfterParentCancel(t *testing.T) {
+	mock := &mockUsageStore{}
+	plugin := NewPersistencePlugin(PersistencePluginConfig{
+		Store:                mock,
+		Stats:                NewRequestStatistics(),
+		BatchSize:            1,
+		FlushIntervalSeconds: 60,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	plugin.Start(ctx)
+
+	// BatchSize 1 flushes each record, so a live worker is the only way to see rows before Stop.
+	plugin.HandleUsage(context.Background(), coreusage.Record{APIKey: "test", Model: "m1", RequestedAt: time.Now()})
+	deadline := time.After(5 * time.Second)
+	for {
+		mock.mu.Lock()
+		rows := len(mock.insertedRows)
+		mock.mu.Unlock()
+		if rows == 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("worker exited with the parent context")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	plugin.HandleUsage(context.Background(), coreusage.Record{APIKey: "test", Model: "m1", RequestedAt: time.Now()})
+	plugin.Stop()
+	if rows := len(mock.insertedRows); rows != 2 {
+		t.Fatalf("rows = %d, want 2", rows)
+	}
+}
+
 func TestPersistencePluginStopDrainsChannel(t *testing.T) {
 	mock := &mockUsageStore{}
 	plugin := NewPersistencePlugin(PersistencePluginConfig{

@@ -129,6 +129,34 @@ func TestPayloadFileRulesSkipUnreadableFile(t *testing.T) {
 	}
 }
 
+func TestNeedsOriginalPayloadSnapshotFileOnlyRules(t *testing.T) {
+	rules := []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "gpt-*"}},
+		Params: map[string]any{"instructions": "/unused"},
+	}}
+	defaultFile := &config.Config{Payload: config.PayloadConfig{DefaultFile: rules}}
+	overrideFile := &config.Config{Payload: config.PayloadConfig{OverrideFile: rules}}
+	for _, tt := range []struct {
+		name      string
+		cfg       *config.Config
+		model     string
+		wantFull  bool
+		wantTools bool
+	}{
+		{"default file", defaultFile, "gpt-5.5", true, false},
+		{"override file", overrideFile, "gpt-5.5", false, true},
+		{"no match", defaultFile, "other", false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := cliproxyexecutor.Request{Model: tt.model}
+			full, tools := NeedsOriginalPayloadSnapshot(tt.cfg, "codex", tt.model, "codex", req, cliproxyexecutor.Options{}, nil)
+			if full != tt.wantFull || tools != tt.wantTools {
+				t.Fatalf("snapshot = (%v, %v), want (%v, %v)", full, tools, tt.wantFull, tt.wantTools)
+			}
+		})
+	}
+}
+
 func TestPayloadFinalizerFileRulesUseOriginalAndTrackOverrides(t *testing.T) {
 	dir := t.TempDir()
 	defaultPath := filepath.Join(dir, "default.md")
